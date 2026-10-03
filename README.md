@@ -1,6 +1,6 @@
 # Cove Narrator
 
-![Cove Narrator](docs/cove-narator.png)
+https://github.com/user-attachments/assets/4172636f-2545-47e2-a9d6-f3a2c65c42eb
 
 Fully offline text-to-speech desktop app with voice blending, phoneme-level pronunciation control, voice cloning, and document reading. Built on [Kokoro ONNX](https://github.com/thewh1teagle/kokoro-onnx) with optional [Qwen3-TTS](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) for HD neural cloning — all processing runs locally on your machine. No accounts, no API keys, no network required after setup.
 
@@ -109,47 +109,6 @@ python -m src.main
 python -m src.main
 ```
 
-## Project structure
-
-```
-cove-narrator/
-  src/
-    main.py              Entry point
-    app.py               Main window, sidebar, voice gallery
-    engine/
-      tts.py             TTS synthesis (text, hybrid, raw, phonemes)
-      analyzer.py        Reference audio analysis (F0, gender detection)
-      audio_dsp.py       Pitch shift, depth, speed conversion
-      voice_blend.py     Voice blend optimizer + custom voice storage
-      clone_tts.py       Voice match engine + optional HD neural cloning
-    tabs/
-      simple_tab.py      Simple narration with inline tags
-      custom_tab.py      Phoneme builder + reference audio matching
-      reader_tab.py      Document reader with sentence tracking
-      clone_tab.py       Voice cloning with auto-analysis + sliders
-    utils/
-      theme.py           Cove dark theme (QSS stylesheet)
-      chrome.py          Custom frameless titlebar + edge resizing
-      config.py          Config persistence + Whooshy migration
-      presets.py          Voice preset save/load
-      export.py          WAV export
-      audio_player.py    Playback with pause/resume
-      settings_dialog.py Settings UI
-    data/
-      dictionary.py      CMU dictionary + G2P fallback
-      phonemes.py        ARPABET phoneme inventory
-    models/
-      loader.py          Model file discovery
-  data/
-    models/              Kokoro ONNX model + voice pack
-    cmudict.txt          CMU pronunciation dictionary
-  build/
-    icon.png             App icon
-    build.sh             Linux build script
-    pyinstaller/         PyInstaller spec
-    deb/                 Debian packaging notes
-  tests/                 pytest test suite
-```
 
 ## Config paths
 

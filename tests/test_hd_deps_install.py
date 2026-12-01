@@ -419,3 +419,90 @@ def test_pip_probe_and_install_share_restored_environment(setup, monkeypatch, or
     if original is None:
         assert probes[0][1] == dict(tabmod.os.environ)
     assert tabmod.os.environ['LD_LIBRARY_PATH'] == '/appimage'
+
+
+def fail_torch_import(monkeypatch, error):
+    import builtins
+    original = builtins.__import__
+    def load(name, *args, **kwargs):
+        if name == 'torch':
+            raise error
+        return original(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', load)
+
+
+def test_vc_runtime_worker_hint_survives_truncation(setup, monkeypatch):
+    app, widget, root = setup
+    fail_torch_import(monkeypatch, OSError('prefix ' * 80 + '[WinError 126] ' + 'tail ' * 150))
+    monkeypatch.setattr(tabmod._HDDepsInstallWorker, '_find_pip', lambda self: ['controlled-pip'])
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: Process())
+    widget._offer_hd_deps_install(['torch'])
+    results = complete(app, widget._hd_deps_worker)
+    status = widget._hd_status.text()
+    assert len(results) == 1 and results[0] != 'success'
+    assert status.startswith('Install failed:')
+    assert status.count('https://aka.ms/vs/17/release/vc_redist.x64.exe') == 1
+    assert status.count('Logs:') == 1 and len(status) < 900
+
+
+@pytest.mark.parametrize('kind,after', [('dll', False), ('dll', True), ('missing', False), ('plain', False), ('wrongarch', False)])
+def test_vc_runtime_tab_avoids_reinstall_loop(setup, monkeypatch, kind, after):
+    app, widget, root = setup
+    (tabmod._hd_deps_dir() / 'torch').mkdir(parents=True)
+    if kind == 'missing':
+        monkeypatch.setitem(sys.modules, 'torch', None)
+    else:
+        error = OSError('[WinError 126] torch_python.dll') if kind == 'dll' else ImportError('package incompatible')
+        if kind == 'wrongarch':
+            error = OSError('[WinError 193] wrong architecture')
+        fail_torch_import(monkeypatch, error)
+    dialogs = []
+    def dialog(self):
+        dialogs.append(True)
+        assert kind != 'dll', 'DLL failure incorrectly re-offered dependency install'
+        return QMessageBox.Cancel
+    monkeypatch.setattr(QMessageBox, 'exec', dialog)
+    widget._on_hd_action(_after_install=after)
+    status = widget._hd_status.text()
+    if kind == 'dll':
+        assert not dialogs
+        assert status.count('https://aka.ms/vs/17/release/vc_redist.x64.exe') == 1
+        assert len(status) < 900
+        if after:
+            assert status.startswith('Still missing after install:')
+        else:
+            assert 'OSError:' in status
+    else:
+        assert dialogs == [True]
+    assert getattr(widget, '_hd_deps_worker', None) is None
+    assert getattr(widget, '_hd_download_worker', None) is None
+
+
+@pytest.mark.parametrize('signature', ['DLL load failed', 'WinError 126', 'WinError 127', 'one of its dependencies'])
+def test_vc_runtime_hint_signatures(setup, monkeypatch, signature):
+    hint = tabmod._vc_runtime_hint(['unrelated', signature, signature])
+    assert hint.count(tabmod._VC_REDIST_URL) == 1
+    assert 'restart the app' in hint
+    assert tabmod._vc_runtime_hint(['ModuleNotFoundError: torch', 'WinError 193']) == ''
+    monkeypatch.setattr(tabmod.platform, 'system', lambda: 'Linux')
+    assert tabmod._vc_runtime_hint([signature]) == ''
+
+
+@pytest.mark.parametrize('error_type', [OSError, ImportError])
+def test_startup_tolerates_optional_torch_import_failure(setup, monkeypatch, error_type):
+    import runpy
+    from src import portable
+    app, widget, root = setup
+    monkeypatch.setattr(sys, 'frozen', False)
+    monkeypatch.setattr(portable, 'is_portable', lambda: True)
+    monkeypatch.setattr(portable, 'portable_data_dir', lambda name: str(root))
+    monkeypatch.setenv('HF_HUB_ENABLE_HF_TRANSFER', '0')
+    monkeypatch.setenv('HF_HUB_DISABLE_XET', '1')
+    fail_torch_import(monkeypatch, error_type('[WinError 126] torch DLL or one of its dependencies'))
+    namespace = runpy.run_path(
+        str(Path(__file__).resolve().parents[1] / 'src' / 'main.py'),
+        run_name='cove_main_import_test',
+    )
+    from src.app import MainWindow
+    assert namespace['MainWindow'] is MainWindow
+    assert namespace['__name__'] == 'cove_main_import_test'

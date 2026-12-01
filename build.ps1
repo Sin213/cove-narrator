@@ -92,6 +92,13 @@ Image.open('build/icon.png').save(
 )
 "@
 
+# torch_python.dll needs this DLL, which torch does not ship.
+# Microsoft permits app-local redistribution of the VC runtime DLLs.
+$vcAtomicWait = Join-Path $env:SystemRoot 'System32\msvcp140_atomic_wait.dll'
+if (-not (Test-Path -LiteralPath $vcAtomicWait)) {
+    throw "Missing $vcAtomicWait. Install the Microsoft VC++ 2015-2022 x64 Redistributable on the BUILD machine."
+}
+
 # --- 3. PyInstaller one-dir (installer input) ---
 Step "[4/8] PyInstaller (one-dir for installer)"
 if (Test-Path build\tmp) { Remove-Item -Recurse -Force build\tmp }
@@ -104,6 +111,7 @@ $commonArgs = @(
     '--icon', 'build\icon.ico',
     '--paths', '.',
     '--collect-submodules', 'src',
+    '--add-binary', ($vcAtomicWait + [IO.Path]::PathSeparator + '.'),
     '--add-data', ("src\vendor\qwen_tts\core\tokenizer_25hz\vq\assets" + [IO.Path]::PathSeparator + "src\vendor\qwen_tts\core\tokenizer_25hz\vq\assets"),
     '--add-data', ("src\vendor\qwen_tts" + [IO.Path]::PathSeparator + "src\vendor\qwen_tts"),
     '--collect-data', 'kokoro_onnx',
@@ -150,6 +158,7 @@ $portableName = "$App-portable"
     --icon build\icon.ico `
     --paths . `
     --collect-submodules src `
+    --add-binary ($vcAtomicWait + [IO.Path]::PathSeparator + '.') `
     --add-data ("src\vendor\qwen_tts\core\tokenizer_25hz\vq\assets" + [IO.Path]::PathSeparator + "src\vendor\qwen_tts\core\tokenizer_25hz\vq\assets") `
     --add-data ("src\vendor\qwen_tts" + [IO.Path]::PathSeparator + "src\vendor\qwen_tts") `
     --collect-data kokoro_onnx `

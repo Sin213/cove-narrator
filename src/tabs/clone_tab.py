@@ -29,6 +29,16 @@ from src.utils.export import export_wav
 
 
 SUPPORTED_FORMATS = (".mp3", ".wav", ".flac", ".ogg", ".m4a", ".opus", ".wma")
+_VC_REDIST_URL = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+
+
+def _vc_runtime_hint(texts):
+    signatures = ("DLL load failed", "WinError 126", "WinError 127", "one of its dependencies")
+    if platform.system() == "Windows" and any(s in text for text in texts for s in signatures):
+        return ("A required Microsoft Visual C++ runtime appears to be missing or outdated. "
+                "Install the Microsoft Visual C++ Redistributable (x64) from "
+                f"{_VC_REDIST_URL} and restart the app.")
+    return ""
 
 
 def _hd_deps_dir() -> Path | None:
@@ -670,6 +680,12 @@ class CloneTab(QWidget):
                 missing.append(mod.replace("_", "-"))
                 import_errors[mod] = f"{type(e).__name__}: {e}"
         if missing:
+            hint = _vc_runtime_hint(import_errors.values())
+            if hint and not _after_install:
+                summary = " ".join(next(iter(import_errors.values())).split())[:250]
+                self._hd_status.setText(f"{hint}\n{summary}")
+                _hd_log(self._hd_status.text())
+                return
             if _after_install:
                 for mod, err in import_errors.items():
                     print(f"[HD deps] {mod}: {err}", file=sys.stderr)
@@ -677,6 +693,7 @@ class CloneTab(QWidget):
                 detail = "; ".join(
                     f"{m}: {e}" for m, e in import_errors.items()
                 )
+                detail += f"\n{hint}" if hint else ""
                 self._hd_status.setText(
                     f"Still missing after install: {', '.join(missing)}.\n"
                     f"{detail}\n(details in hd_install.log next to the app)"
@@ -1011,9 +1028,14 @@ class _HDDepsInstallWorker(QThread):
             self.succeeded.emit()
         except Exception as e:
             _hd_log(str(e))
+            hint = _vc_runtime_hint([str(e)])
             cause = " ".join(str(e).split())
-            if len(cause) > 450:
+            if hint and len(cause) > 220:
+                cause = cause[:80] + " ... " + cause[-120:]
+            elif len(cause) > 450:
                 cause = cause[:120] + " ... " + cause[-300:]
+            if hint:
+                cause += f"\n{hint}"
             msg = (f"{cause}\nLogs: {Path(sys.executable).parent / 'hd_install.log'}; "
                    f"{pip_log_path}")
             _hd_log(msg)

@@ -36,9 +36,10 @@ if getattr(sys, 'frozen', False):
     _sys_py = shutil.which('python3') or shutil.which('python')
     if _sys_py:
         multiprocessing.set_executable(_sys_py)
+# Torch is an optional HD dependency; DLL-load failures raise OSError.
 try:
     import torch
-except ImportError:
+except Exception:
     pass
 
 from PySide6.QtWidgets import QApplication, QMessageBox

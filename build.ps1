@@ -53,6 +53,23 @@ foreach ($m in ($stdlibList -split "`r?`n")) {
     }
 }
 Write-Host ("  -> {0} stdlib modules" -f ($stdlibHidden.Count / 2))
+# Collect runtime-imported submodules without expanding the command line per module.
+$stdlibPackageDeny = $stdlibDeny + @('curses','msilib','ensurepip','venv')
+$stdlibPackages = & .\.buildenv\Scripts\python.exe -c @"
+import importlib.util, sys
+for name in sorted(sys.stdlib_module_names):
+    if name.startswith('_') or name in sys.argv[1:]:
+        continue
+    spec = importlib.util.find_spec(name)
+    if spec is not None and spec.submodule_search_locations is not None:
+        print(name)
+"@ @stdlibPackageDeny
+foreach ($pkg in ($stdlibPackages -split "`r?`n")) {
+    if ($pkg.Trim()) {
+        $stdlibHidden += @('--collect-submodules', $pkg.Trim())
+    }
+}
+Write-Host ("  -> {0} stdlib packages" -f @($stdlibPackages).Count)
 
 # --- 2. Download model files if missing ---
 Step "[2/8] Downloading model files"

@@ -647,7 +647,17 @@ class CloneTab(QWidget):
 
     # -- HD Neural Clone (optional download) --
 
+    def _hd_work_in_progress(self):
+        for name in ('_hd_deps_worker', '_hd_download_worker'):
+            worker = getattr(self, name, None)
+            if worker is not None and worker.isRunning():
+                self._hd_status.setText("HD setup already in progress.")
+                return True
+        return False
+
     def _on_hd_action(self, _after_install=False):
+        if self._hd_work_in_progress():
+            return
         if not _after_install:
             _purge_stale_hd_deps()
         _ensure_hd_deps_on_path()
@@ -705,11 +715,13 @@ class CloneTab(QWidget):
         self._hd_status.setText("Downloading Qwen3-TTS model…")
         self._hd_download_worker = _HDDownloadWorker(qwen)
         self._hd_download_worker.progress.connect(lambda msg: self._hd_status.setText(msg))
-        self._hd_download_worker.finished.connect(self._on_hd_download_done)
+        self._hd_download_worker.succeeded.connect(self._on_hd_download_done)
         self._hd_download_worker.error.connect(lambda msg: self._on_hd_download_error(msg))
         self._hd_download_worker.start()
 
     def _offer_hd_deps_install(self, missing: list[str]):
+        if self._hd_work_in_progress():
+            return
         from PySide6.QtWidgets import QMessageBox
         is_frozen = getattr(sys, 'frozen', False)
 
@@ -740,7 +752,7 @@ class CloneTab(QWidget):
         self._hd_status.setText("Installing HD dependencies…")
         self._hd_deps_worker = _HDDepsInstallWorker(deps_dir)
         self._hd_deps_worker.progress.connect(lambda msg: self._hd_status.setText(msg))
-        self._hd_deps_worker.finished.connect(self._on_hd_deps_installed)
+        self._hd_deps_worker.succeeded.connect(self._on_hd_deps_installed)
         self._hd_deps_worker.error.connect(lambda msg: self._on_hd_deps_error(msg))
         self._hd_deps_worker.start()
 
@@ -796,7 +808,7 @@ class CloneTab(QWidget):
 
 
 class _HDDownloadWorker(QThread):
-    finished = Signal()
+    succeeded = Signal()
     progress = Signal(str)
     error = Signal(str)
 
@@ -807,7 +819,9 @@ class _HDDownloadWorker(QThread):
     def run(self):
         try:
             self._engine.download(progress_cb=lambda msg: self.progress.emit(msg))
-            self.finished.emit()
+            if not self._engine.is_downloaded():
+                raise RuntimeError("Download finished but the HD model is missing. Retry the download.")
+            self.succeeded.emit()
         except Exception as e:
             self.error.emit(str(e))
 
@@ -837,7 +851,7 @@ class _HDSynthWorker(QThread):
 
 
 class _HDDepsInstallWorker(QThread):
-    finished = Signal()
+    succeeded = Signal()
     progress = Signal(str)
     error = Signal(str)
 
@@ -870,15 +884,24 @@ class _HDDepsInstallWorker(QThread):
             kw["creationflags"] = subprocess.CREATE_NO_WINDOW
         return kw
 
+    @staticmethod
+    def _subprocess_env() -> dict:
+        env = {**os.environ}
+        orig_ldpath = os.environ.get("APPIMAGE_ORIG_LD_LIBRARY_PATH")
+        if orig_ldpath is not None:
+            env["LD_LIBRARY_PATH"] = orig_ldpath
+        return env
+
     def run(self):
+        pip_log = None
+        pip_log_path = (self._deps_dir.parent if self._deps_dir else Path.cwd()) / "hd_pip_install.log"
         try:
             pip_cmd = self._find_pip()
             if not pip_cmd:
-                self.error.emit(
+                raise RuntimeError(
                     "Could not find pip or Python on this system.\n"
                     "Install Python from python.org, then restart the app."
                 )
-                return
 
             cmd = [*pip_cmd, "install", "--progress-bar", "off"]
             if self._deps_dir:
@@ -899,13 +922,9 @@ class _HDDepsInstallWorker(QThread):
             pip_log = open(
                 pip_log_path, "w", encoding="utf-8", errors="replace"
             )
-            env = {**os.environ}
-            orig_ldpath = os.environ.get("APPIMAGE_ORIG_LD_LIBRARY_PATH")
-            if orig_ldpath is not None:
-                env["LD_LIBRARY_PATH"] = orig_ldpath
             proc = subprocess.Popen(
                 cmd, stdout=pip_log, stderr=subprocess.STDOUT,
-                env=env, **self._popen_kwargs(),
+                env=self._subprocess_env(), **self._popen_kwargs(),
             )
 
             start = time.monotonic()
@@ -956,16 +975,13 @@ class _HDDepsInstallWorker(QThread):
                 except OSError:
                     tail = ""
                 _hd_log(f"pip install failed (exit {proc.returncode}):\n{tail}")
-                self.error.emit(
-                    "Installation failed. Check your internet connection.\n"
-                    "(details in hd_install.log next to the app)"
-                )
-                return
+                raise RuntimeError(f"pip install failed (exit {proc.returncode}): {tail[-300:]}")
 
             import importlib
             if self._deps_dir:
                 _ensure_hd_deps_on_path()
-                py_dir = self._deps_dir.parent / "_python"
+                from src.engine.clone_tts import embedded_python_dir
+                py_dir = embedded_python_dir()
                 if py_dir.is_dir():
                     for zf in py_dir.glob("python*.zip"):
                         if str(zf) not in sys.path:
@@ -986,90 +1002,111 @@ class _HDDepsInstallWorker(QThread):
                 )
                 for m, e in failed.items():
                     _hd_log(f"worker verify import failed: {m}: {e}")
-                self.error.emit(
+                raise RuntimeError(
                     f"Packages installed but imports failed:\n{details}"
                 )
-                return
 
-            self.finished.emit()
-        except subprocess.TimeoutExpired:
-            self.error.emit("Installation timed out.")
+            if pip_log:
+                pip_log.close()
+            self.succeeded.emit()
         except Exception as e:
-            self.error.emit(str(e))
+            _hd_log(str(e))
+            cause = " ".join(str(e).split())
+            if len(cause) > 450:
+                cause = cause[:120] + " ... " + cause[-300:]
+            msg = (f"{cause}\nLogs: {Path(sys.executable).parent / 'hd_install.log'}; "
+                   f"{pip_log_path}")
+            _hd_log(msg)
+            self.error.emit(msg)
+        finally:
+            if pip_log:
+                pip_log.close()
 
-    def _find_pip(self) -> list[str] | None:
-        if not getattr(sys, 'frozen', False):
-            return [sys.executable, "-m", "pip"]
-
-        from src.engine.clone_tts import find_matching_python
-        py = find_matching_python()
-        if py:
-            _hd_log(f"_find_pip: using {' '.join(py)} -m pip")
-            return [*py, "-m", "pip"]
-
-        ver_str = f"{sys.version_info.major}.{sys.version_info.minor}"
-        if platform.system() == "Windows":
-            self.progress.emit(
-                f"No compatible Python {ver_str} found on PATH. "
-                "Bootstrapping one…"
+    def _checked_step(self, cmd, step, timeout=300):
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout,
+                env=self._subprocess_env(), **self._popen_kwargs(),
             )
-            _hd_log(f"_find_pip: no system Python {ver_str}; bootstrapping embeddable")
+        except (OSError, subprocess.SubprocessError) as e:
+            raise RuntimeError(f"{step} could not run: {e}") from e
+        tail = f"{result.stdout or ''}\n{result.stderr or ''}"
+        _hd_log(f"{step} (exit {result.returncode}):\n{tail}")
+        if result.returncode:
+            raise RuntimeError(f"{step} failed (exit {result.returncode}): {tail[-300:]}")
+        return result
+
+    def _find_pip(self) -> list[str]:
+        from src.engine.clone_tts import find_matching_python
+        py = find_matching_python() if getattr(sys, 'frozen', False) else [sys.executable]
+        if py:
+            try:
+                self._checked_step([*py, "-m", "pip", "--version"], "pip verification", 30)
+                return [*py, "-m", "pip"]
+            except RuntimeError as e:
+                _hd_log(str(e))
+        ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+        if platform.system() == "Windows":
+            self.progress.emit(f"No compatible Python {ver} with pip found. Bootstrapping one…")
             return self._bootstrap_windows_pip()
-        return None
+        raise RuntimeError(f"No working Python {ver} with pip. Install Python and pip, then restart the app.")
 
-    def _bootstrap_windows_pip(self) -> list[str] | None:
-        py_dir = self._deps_dir.parent / "_python"
+    def _bootstrap_windows_pip(self) -> list[str]:
+        import urllib.request
+        import zipfile
+        from src.engine.clone_tts import embedded_python_dir, _python_version_matches
+
+        py_dir = embedded_python_dir()
         py_exe = py_dir / "python.exe"
+        zip_path = py_dir / "python.zip"
+        get_pip = py_dir / "get-pip.py"
+        step = "creating Python runtime directory"
 
-        if py_exe.exists():
-            return [str(py_exe), "-m", "pip"]
+        def download(url, target):
+            part = target.with_name(target.name + ".part")
+            try:
+                with urllib.request.urlopen(url, timeout=60) as response, part.open("wb") as out:
+                    shutil.copyfileobj(response, out)
+                part.replace(target)
+            except Exception as e:
+                raise RuntimeError(f"Download {url} failed: {e}. Check your connection and retry.") from e
+            finally:
+                part.unlink(missing_ok=True)
 
         try:
-            import urllib.request
-            import zipfile
-
             py_dir.mkdir(parents=True, exist_ok=True)
-
-            ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-            arch = "amd64" if platform.machine().endswith("64") else "win32"
-            url = (
-                f"https://www.python.org/ftp/python/{ver}/"
-                f"python-{ver}-embed-{arch}.zip"
-            )
-            zip_path = py_dir / "python.zip"
-            self.progress.emit("Downloading Python runtime (~15 MB)…")
-            urllib.request.urlretrieve(url, zip_path)
-
-            with zipfile.ZipFile(zip_path) as zf:
-                zf.extractall(py_dir)
-            zip_path.unlink()
-
+            if not py_exe.exists() or not _python_version_matches([str(py_exe)]):
+                ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+                arch = "amd64" if platform.machine().endswith("64") else "win32"
+                url = f"https://www.python.org/ftp/python/{ver}/python-{ver}-embed-{arch}.zip"
+                self.progress.emit("Downloading Python runtime (~15 MB)…")
+                step = f"downloading/extracting Python runtime from {url}"
+                download(url, zip_path)
+                with zipfile.ZipFile(zip_path) as zf:
+                    zf.extractall(py_dir)
+                if not _python_version_matches([str(py_exe)]):
+                    raise RuntimeError(f"Python {ver} at {py_exe} cannot run or has an incompatible version")
+            step = "enabling Python site imports"
             for pth in py_dir.glob("python*._pth"):
                 text = pth.read_text()
                 pth.write_text(text.replace("#import site", "import site"))
-
-            self.progress.emit("Setting up pip…")
-            get_pip = py_dir / "get-pip.py"
-            urllib.request.urlretrieve(
-                "https://bootstrap.pypa.io/get-pip.py", get_pip,
-            )
-            subprocess.run(
-                [str(py_exe), str(get_pip)],
-                capture_output=True, timeout=300,
-                **self._popen_kwargs(),
-            )
-            get_pip.unlink(missing_ok=True)
-
+            pip_cmd = [str(py_exe), "-m", "pip"]
+            try:
+                self._checked_step([*pip_cmd, "--version"], "pip verification", 30)
+            except RuntimeError:
+                self.progress.emit("Setting up pip…")
+                step = "get-pip.py bootstrap"
+                download("https://bootstrap.pypa.io/get-pip.py", get_pip)
+                self._checked_step([str(py_exe), str(get_pip)], step)
+                self._checked_step([*pip_cmd, "--version"], "pip verification", 30)
             self.progress.emit("Installing build tools…")
-            subprocess.run(
-                [str(py_exe), "-m", "pip", "install",
-                 "setuptools", "wheel"],
-                capture_output=True, timeout=300,
-                **self._popen_kwargs(),
-            )
-
-            if py_exe.exists():
-                return [str(py_exe), "-m", "pip"]
-        except Exception:
-            pass
-        return None
+            step = "installing build tools (setuptools/wheel)"
+            self._checked_step([*pip_cmd, "install", "setuptools", "wheel"], step)
+            return pip_cmd
+        except RuntimeError:
+            raise
+        except Exception as e:
+            raise RuntimeError(f"{step}: {e}. Retry setup.") from e
+        finally:
+            for artifact in (zip_path, zip_path.with_name("python.zip.part"), get_pip):
+                artifact.unlink(missing_ok=True)

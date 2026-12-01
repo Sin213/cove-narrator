@@ -10,14 +10,35 @@ from src.engine.tts import TTSEngine
 from src.engine.audio_dsp import apply_all
 
 
+def embedded_python_dir() -> Path:
+    import sys
+    if is_portable():
+        return Path(portable_data_dir("cove-narrator")) / "_python"
+    return Path(sys.executable).parent / "dependencies" / "_python"
+
+
+def _python_version_matches(args, timeout=10):
+    import sys
+    import subprocess
+    import platform
+    kw = {"creationflags": 0x08000000} if platform.system() == "Windows" else {}
+    try:
+        result = subprocess.run(
+            [*args, "-c", "import sys, ssl; print(sys.version_info[:2])"],
+            capture_output=True, text=True, timeout=timeout, **kw,
+        )
+        return result.returncode == 0 and result.stdout.strip() == str(sys.version_info[:2])
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def find_matching_python(timeout: int = 10):
     """Return an argv prefix for a Python interpreter whose version matches the
     frozen app's (e.g. ['C:/Windows/py.exe', '-3.12'] or ['python']), or None.
 
     Used both to pip-install the HD deps and to run the model-download
-    subprocess, so they share one reliable interpreter instead of a hardcoded
-    embeddable that the installer no longer bootstraps. Falls back to that
-    embeddable if it happens to exist."""
+    subprocess, so they share one compatible interpreter. Prefer the validated
+    embedded runtime created by the installer over PATH interpreters."""
     import os
     import sys
     import shutil
@@ -27,12 +48,11 @@ def find_matching_python(timeout: int = 10):
     if not getattr(sys, "frozen", False):
         return [sys.executable]
 
-    app_ver = str(sys.version_info[:2])
-    ver_str = f"{sys.version_info.major}.{sys.version_info.minor}"
-    kw = {}
-    if platform.system() == "Windows":
-        kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    emb = embedded_python_dir() / "python.exe"
+    if emb.exists() and _python_version_matches([str(emb)], timeout):
+        return [str(emb)]
 
+    ver_str = f"{sys.version_info.major}.{sys.version_info.minor}"
     candidates = []
     if platform.system() == "Windows":
         candidates.append(["py", f"-{ver_str}"])
@@ -43,15 +63,8 @@ def find_matching_python(timeout: int = 10):
         if not exe:
             continue
         args = [exe, *cmd[1:]]
-        try:
-            r = subprocess.run(
-                [*args, "-c", "import sys; print(sys.version_info[:2])"],
-                capture_output=True, text=True, timeout=timeout, **kw,
-            )
-            if r.stdout.strip() == app_ver:
-                return args
-        except Exception:
-            pass
+        if _python_version_matches(args, timeout):
+            return args
 
     if platform.system() == "Linux":
         env = {**os.environ}
@@ -81,9 +94,6 @@ def find_matching_python(timeout: int = 10):
             except Exception:
                 pass
 
-    emb = Path(sys.executable).parent / "dependencies" / "_python" / "python.exe"
-    if emb.exists():
-        return [str(emb)]
     return None
 
 
